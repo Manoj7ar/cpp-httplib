@@ -4427,14 +4427,17 @@ struct ChunkedDecoder {
 // elsewhere.
 class mmap {
 public:
-  mmap(const char *path);
+  mmap(const char *path, bool nofollow = false);
   ~mmap();
 
-  bool open(const char *path);
+  bool open(const char *path, bool nofollow = false);
   void close();
 
   bool is_open() const;
   size_t size() const;
+  // Canonical path of the file that was opened, when open() was asked not to
+  // follow a final symlink. Empty if that path could not be read back.
+  const std::string &opened_path() const;
   // Copies up to len bytes from offset into buf and returns how many: fewer,
   // down to 0, if the file has shrunk since it was opened.
   size_t read(size_t offset, char *buf, size_t len) const;
@@ -4449,6 +4452,7 @@ private:
   int fd_ = -1;
 #endif
   size_t size_ = 0;
+  std::string opened_path_;
 };
 
 // NOTE: https://www.rfc-editor.org/rfc/rfc9110#section-5
@@ -6650,6 +6654,54 @@ inline bool is_path_within_base(const std::string &resolved_path,
 #endif
 }
 
+#if defined(_WIN32)
+inline bool final_path_from_handle(HANDLE h, std::string &resolved) {
+  std::wstring wbuf(MAX_PATH, L'\0');
+  auto len = ::GetFinalPathNameByHandleW(
+      h, &wbuf[0], static_cast<DWORD>(wbuf.size()), FILE_NAME_NORMALIZED);
+  if (len >= wbuf.size()) {
+    wbuf.resize(len);
+    len = ::GetFinalPathNameByHandleW(
+        h, &wbuf[0], static_cast<DWORD>(wbuf.size()), FILE_NAME_NORMALIZED);
+  }
+  if (len == 0 || len >= wbuf.size()) { return false; }
+
+  auto n = ::WideCharToMultiByte(CP_UTF8, 0, wbuf.data(), static_cast<int>(len),
+                                 nullptr, 0, nullptr, nullptr);
+  if (n <= 0) { return false; }
+  resolved.assign(static_cast<size_t>(n), '\0');
+  ::WideCharToMultiByte(CP_UTF8, 0, wbuf.data(), static_cast<int>(len),
+                        &resolved[0], n, nullptr, nullptr);
+  return true;
+}
+#else
+inline bool final_path_from_fd(int fd, std::string &resolved) {
+#if defined(__APPLE__)
+  char buf[PATH_MAX];
+  if (::fcntl(fd, F_GETPATH, buf) == -1) { return false; }
+  resolved = buf;
+  return true;
+#else
+  char proc[64];
+  auto n = std::snprintf(proc, sizeof(proc), "/proc/self/fd/%d", fd);
+  if (n <= 0 || static_cast<size_t>(n) >= sizeof(proc)) { return false; }
+  char buf[PATH_MAX];
+  auto len = ::readlink(proc, buf, sizeof(buf) - 1);
+  if (len < 0 || static_cast<size_t>(len) >= sizeof(buf) - 1) { return false; }
+  // A replaced or unlinked file is not a path we can still place in the mount.
+  static const char deleted[] = " (deleted)";
+  const auto deleted_len = sizeof(deleted) - 1;
+  if (static_cast<size_t>(len) >= deleted_len &&
+      std::memcmp(buf + len - static_cast<ssize_t>(deleted_len), deleted,
+                  deleted_len) == 0) {
+    return false;
+  }
+  resolved.assign(buf, static_cast<size_t>(len));
+  return true;
+#endif
+}
+#endif
+
 inline FileStat::FileStat(const std::string &path) {
 #if defined(_WIN32)
   auto wpath = u8string_to_wstring(path.c_str());
@@ -7170,20 +7222,25 @@ inline void stream_line_reader::append(const char *data, size_t size) {
   }
 }
 
-inline mmap::mmap(const char *path) { open(path); }
+inline mmap::mmap(const char *path, bool nofollow) { open(path, nofollow); }
 
 inline mmap::~mmap() { close(); }
 
-inline bool mmap::open(const char *path) {
+inline bool mmap::open(const char *path, bool nofollow) {
   close();
 
 #if defined(_WIN32)
   auto wpath = u8string_to_wstring(path);
   if (wpath.empty()) { return false; }
 
-  hFile_ =
-      ::CreateFile2(wpath.c_str(), GENERIC_READ,
-                    FILE_SHARE_READ | FILE_SHARE_WRITE, OPEN_EXISTING, NULL);
+  CREATEFILE2_EXTENDED_PARAMETERS params{};
+  params.dwSize = sizeof(params);
+  // Open the named file itself when asked, so a symlink swapped in after the
+  // mount check is not followed to a file outside the mount.
+  if (nofollow) { params.dwFileFlags = FILE_FLAG_OPEN_REPARSE_POINT; }
+  hFile_ = ::CreateFile2(wpath.c_str(), GENERIC_READ,
+                         FILE_SHARE_READ | FILE_SHARE_WRITE, OPEN_EXISTING,
+                         nofollow ? &params : NULL);
 
   if (hFile_ == INVALID_HANDLE_VALUE) { return false; }
 
@@ -7195,12 +7252,19 @@ inline bool mmap::open(const char *path) {
   if (!fits_in_size_t(static_cast<uint64_t>(size.QuadPart))) { return false; }
   size_ = static_cast<size_t>(size.QuadPart);
 
+  if (nofollow && !final_path_from_handle(hFile_, opened_path_)) {
+    close();
+    return false;
+  }
+
   hMapping_ =
       ::CreateFileMappingFromApp(hFile_, NULL, PAGE_READONLY, size_, NULL);
 
   // Special treatment for an empty file...
   if (hMapping_ == NULL && size_ == 0) {
+    auto saved_path = opened_path_;
     close();
+    opened_path_ = std::move(saved_path);
     is_open_empty_file = true;
     return true;
   }
@@ -7218,7 +7282,10 @@ inline bool mmap::open(const char *path) {
   }
 #else
   // O_NONBLOCK so that opening a FIFO does not wait for a writer.
-  fd_ = ::open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+  // O_NOFOLLOW refuses a final symlink swapped in after the mount check.
+  auto flags = O_RDONLY | O_NONBLOCK | O_CLOEXEC;
+  if (nofollow) { flags |= O_NOFOLLOW; }
+  fd_ = ::open(path, flags);
   if (fd_ == -1) { return false; }
 
   // Only a regular file has a size to serve, unlike a directory or a device.
@@ -7229,6 +7296,11 @@ inline bool mmap::open(const char *path) {
     return false;
   }
   size_ = static_cast<size_t>(sb.st_size);
+
+  if (nofollow && !final_path_from_fd(fd_, opened_path_)) {
+    close();
+    return false;
+  }
 #endif
 
   return true;
@@ -7244,7 +7316,10 @@ inline bool mmap::is_open() const {
 
 inline size_t mmap::size() const { return size_; }
 
+inline const std::string &mmap::opened_path() const { return opened_path_; }
+
 inline void mmap::close() {
+  opened_path_.clear();
 #if defined(_WIN32)
   if (addr_) {
     ::UnmapViewOfFile(addr_);
@@ -16096,7 +16171,9 @@ inline bool Server::handle_file_request(Request &req, Response &res) {
         return true;
       }
 
-      detail::FileStat stat(path);
+      // Stat and open the path that was checked, not the request path. The
+      // request path can be a symlink that is replaced after the check.
+      detail::FileStat stat(resolved_path);
 
       if (stat.is_dir()) {
         // Relative, so "//dir" cannot name another host; "./" keeps a ':'
@@ -16142,10 +16219,17 @@ inline bool Server::handle_file_request(Request &req, Response &res) {
 
         check_if_range(req, etag, mtime);
 
-        auto mm = std::make_shared<detail::mmap>(path.c_str());
+        auto mm = std::make_shared<detail::mmap>(resolved_path.c_str(), true);
         if (!mm->is_open()) {
           output_error_log(Error::OpenFile, &req);
           return false;
+        }
+        // The open can still land outside if a parent directory is swapped
+        // for a symlink after the check. Trust the file that was opened.
+        if (!detail::is_path_within_base(mm->opened_path(),
+                                         entry.resolved_base_dir)) {
+          res.status = StatusCode::Forbidden_403;
+          return true;
         }
 
         detail::set_file_content_provider(res, mm, content_type, encoding);
