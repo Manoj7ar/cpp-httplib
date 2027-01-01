@@ -4435,6 +4435,7 @@ public:
 
   bool is_open() const;
   size_t size() const;
+  bool resolved_path(std::string &resolved) const;
   // Copies up to len bytes from offset into buf and returns how many: fewer,
   // down to 0, if the file has shrunk since it was opened.
   size_t read(size_t offset, char *buf, size_t len) const;
@@ -4449,6 +4450,7 @@ private:
   int fd_ = -1;
 #endif
   size_t size_ = 0;
+  std::string resolved_path_;
 };
 
 // NOTE: https://www.rfc-editor.org/rfc/rfc9110#section-5
@@ -6646,6 +6648,47 @@ inline bool canonicalize_path(const char *path, std::string &resolved) {
   return true;
 }
 
+// Path of a file or directory that is already open. Checking this, rather
+// than the name used to open it, still holds if that name is replaced with a
+// symlink between the check and the open.
+inline bool canonicalize_opened(
+#if defined(_WIN32)
+    HANDLE h,
+#else
+    int fd,
+#endif
+    std::string &resolved) {
+#if defined(_WIN32)
+  if (h == INVALID_HANDLE_VALUE || h == NULL) { return false; }
+  std::wstring wbuf(MAX_PATH, L'\0');
+  auto len = ::GetFinalPathNameByHandleW(
+      h, &wbuf[0], static_cast<DWORD>(wbuf.size()), FILE_NAME_NORMALIZED);
+  if (len >= wbuf.size()) {
+    wbuf.resize(len);
+    len = ::GetFinalPathNameByHandleW(
+        h, &wbuf[0], static_cast<DWORD>(wbuf.size()), FILE_NAME_NORMALIZED);
+  }
+  if (len == 0 || len >= wbuf.size()) { return false; }
+
+  auto n = ::WideCharToMultiByte(CP_UTF8, 0, wbuf.data(), static_cast<int>(len),
+                                 nullptr, 0, nullptr, nullptr);
+  if (n <= 0) { return false; }
+  resolved.assign(static_cast<size_t>(n), '\0');
+  ::WideCharToMultiByte(CP_UTF8, 0, wbuf.data(), static_cast<int>(len),
+                        &resolved[0], n, nullptr, nullptr);
+  return true;
+#elif defined(__APPLE__)
+  char buf[PATH_MAX];
+  if (::fcntl(fd, F_GETPATH, buf) == -1) { return false; }
+  return canonicalize_path(buf, resolved);
+#else
+  char proc[64];
+  auto n = std::snprintf(proc, sizeof(proc), "/proc/self/fd/%d", fd);
+  if (n <= 0 || static_cast<size_t>(n) >= sizeof(proc)) { return false; }
+  return canonicalize_path(proc, resolved);
+#endif
+}
+
 inline bool is_path_within_base(const std::string &resolved_path,
                                 const std::string &resolved_base) {
 #if defined(_WIN32)
@@ -7183,6 +7226,7 @@ inline mmap::~mmap() { close(); }
 
 inline bool mmap::open(const char *path) {
   close();
+  resolved_path_.clear();
 
 #if defined(_WIN32)
   auto wpath = u8string_to_wstring(path);
@@ -7207,7 +7251,11 @@ inline bool mmap::open(const char *path) {
 
   // Special treatment for an empty file...
   if (hMapping_ == NULL && size_ == 0) {
+    std::string resolved;
+    auto resolved_ok = canonicalize_opened(hFile_, resolved);
     close();
+    if (!resolved_ok) { return false; }
+    resolved_path_ = std::move(resolved);
     is_open_empty_file = true;
     return true;
   }
@@ -7238,6 +7286,15 @@ inline bool mmap::open(const char *path) {
   size_ = static_cast<size_t>(sb.st_size);
 #endif
 
+#if defined(_WIN32)
+  if (!canonicalize_opened(hFile_, resolved_path_)) {
+#else
+  if (!canonicalize_opened(fd_, resolved_path_)) {
+#endif
+    close();
+    return false;
+  }
+
   return true;
 }
 
@@ -7250,6 +7307,12 @@ inline bool mmap::is_open() const {
 }
 
 inline size_t mmap::size() const { return size_; }
+
+inline bool mmap::resolved_path(std::string &resolved) const {
+  if (!is_open() || resolved_path_.empty()) { return false; }
+  resolved = resolved_path_;
+  return true;
+}
 
 inline void mmap::close() {
 #if defined(_WIN32)
@@ -7276,6 +7339,7 @@ inline void mmap::close() {
   }
 #endif
   size_ = 0;
+  resolved_path_.clear();
 }
 inline int close_socket(socket_t sock) noexcept {
 #ifdef _WIN32
@@ -16091,32 +16155,25 @@ inline bool Server::handle_file_request(Request &req, Response &res) {
       auto path = entry.base_dir + sub_path;
       if (path.back() == '/') { path += "index.html"; }
 
-      // Defense-in-depth: is_valid_path blocks ".." traversal in the URL,
-      // but symlinks/junctions can still escape the base directory. A path
-      // that cannot be resolved, which includes one that does not exist, is
-      // not served from here.
-      std::string resolved_path;
-      if (!detail::canonicalize_path(path.c_str(), resolved_path)) { continue; }
-      if (!detail::is_path_within_base(resolved_path,
-                                       entry.resolved_base_dir)) {
-        res.status = StatusCode::Forbidden_403;
-        return true;
-      }
+      // Open first, then check the opened file. is_valid_path blocks ".." in
+      // the URL, but a symlink or junction can still lead out of the mount,
+      // and the name can be replaced between a check and a later open.
+      auto mm = std::make_shared<detail::mmap>(path.c_str());
+      if (mm->is_open()) {
+        std::string resolved_path;
+        if (!mm->resolved_path(resolved_path)) { continue; }
+        if (!detail::is_path_within_base(resolved_path,
+                                         entry.resolved_base_dir)) {
+          res.status = StatusCode::Forbidden_403;
+          return true;
+        }
 
-      detail::FileStat stat(path);
+        detail::FileStat stat(resolved_path);
+        if (!stat.is_file()) {
+          output_error_log(Error::OpenFile, &req);
+          return false;
+        }
 
-      if (stat.is_dir()) {
-        // Relative, so "//dir" cannot name another host; "./" keeps a ':'
-        // in the name from reading as a scheme.
-        auto name = req.path.substr(req.path.rfind('/') + 1);
-        auto location = "./" + encode_path_component(name) + "/";
-        auto query = detail::query_of(req.target);
-        if (!query.empty()) { location += "?" + query; }
-        res.set_redirect(location, StatusCode::MovedPermanently_301);
-        return true;
-      }
-
-      if (stat.is_file()) {
         for (const auto &kv : entry.headers) {
           res.set_header(kv.first, kv.second);
         }
@@ -16125,7 +16182,7 @@ inline bool Server::handle_file_request(Request &req, Response &res) {
             path, file_extension_and_mimetype_map_, default_file_mimetype_);
         auto encoding = detail::EncodingType::None;
         if (static_file_compression_) {
-          encoding = static_file_encoding(req, res, content_type, stat.size());
+          encoding = static_file_encoding(req, res, content_type, mm->size());
         }
 
         // The ETag names the representation actually sent, so a client that
@@ -16149,12 +16206,6 @@ inline bool Server::handle_file_request(Request &req, Response &res) {
 
         check_if_range(req, etag, mtime);
 
-        auto mm = std::make_shared<detail::mmap>(path.c_str());
-        if (!mm->is_open()) {
-          output_error_log(Error::OpenFile, &req);
-          return false;
-        }
-
         detail::set_file_content_provider(res, mm, content_type, encoding);
 
         if (req.method != "HEAD" && file_request_handler_) {
@@ -16162,9 +16213,31 @@ inline bool Server::handle_file_request(Request &req, Response &res) {
         }
 
         return true;
-      } else {
-        output_error_log(Error::OpenFile, &req);
       }
+
+      // Not a regular file. A directory is redirected to its slash form;
+      // anything else is left for the next mount, or a 404.
+      std::string resolved_path;
+      if (!detail::canonicalize_path(path.c_str(), resolved_path)) { continue; }
+      if (!detail::is_path_within_base(resolved_path,
+                                       entry.resolved_base_dir)) {
+        res.status = StatusCode::Forbidden_403;
+        return true;
+      }
+
+      detail::FileStat stat(path);
+      if (stat.is_dir()) {
+        // Relative, so "//dir" cannot name another host; "./" keeps a ':'
+        // in the name from reading as a scheme.
+        auto name = req.path.substr(req.path.rfind('/') + 1);
+        auto location = "./" + encode_path_component(name) + "/";
+        auto query = detail::query_of(req.target);
+        if (!query.empty()) { location += "?" + query; }
+        res.set_redirect(location, StatusCode::MovedPermanently_301);
+        return true;
+      }
+
+      output_error_log(Error::OpenFile, &req);
     }
   }
   return false;

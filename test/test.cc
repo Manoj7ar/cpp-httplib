@@ -35433,6 +35433,111 @@ TEST(SymlinkTest, SymlinkEscapeFromBaseDirectory) {
   ASSERT_TRUE(res) << "Error: " << to_string(res.error());
   EXPECT_EQ(StatusCode::Forbidden_403, res->status);
 }
+
+// A symlink that stays inside the mount is still served.
+TEST(SymlinkTest, SymlinkInsideBaseDirectoryIsServed) {
+  auto served_dir = std::string("./symlink_inside_served");
+  mkdir(served_dir.c_str(), 0755);
+  {
+    std::ofstream ofs(served_dir + "/ok.txt");
+    ofs << "INSIDE_DATA";
+  }
+  ASSERT_EQ(0, symlink("ok.txt", (served_dir + "/link.txt").c_str()));
+
+  auto se = detail::scope_exit([&] {
+    unlink((served_dir + "/link.txt").c_str());
+    unlink((served_dir + "/ok.txt").c_str());
+    rmdir(served_dir.c_str());
+  });
+
+  Server svr;
+  svr.set_mount_point("/", served_dir);
+  auto port = svr.bind_to_any_port(HOST);
+  std::thread listen_thread([&]() { svr.listen_after_bind(); });
+  auto se2 = detail::scope_exit([&] {
+    svr.stop();
+    listen_thread.join();
+  });
+  svr.wait_until_ready();
+
+  Client cli(HOST, port);
+  auto res = cli.Get("/link.txt");
+  ASSERT_TRUE(res) << "Error: " << to_string(res.error());
+  EXPECT_EQ(StatusCode::OK_200, res->status);
+  EXPECT_EQ("INSIDE_DATA", res->body);
+}
+
+// Replacing a served name with a symlink to a file outside the mount, while
+// requests are in flight, must not return that outside file.
+TEST(SymlinkTest, ReplacedSymlinkDoesNotEscapeBaseDirectory) {
+  auto secret_dir = std::string("./symlink_race_secret");
+  auto served_dir = std::string("./symlink_race_served");
+  mkdir(secret_dir.c_str(), 0755);
+  mkdir(served_dir.c_str(), 0755);
+  {
+    std::ofstream ofs(secret_dir + "/secret.txt");
+    ofs << "SECRET_DATA";
+  }
+  {
+    std::ofstream ofs(served_dir + "/public.txt");
+    ofs << "PUBLIC_DATA";
+  }
+  {
+    std::ofstream ofs(served_dir + "/file.txt");
+    ofs << "PUBLIC_DATA";
+  }
+
+#ifdef PATH_MAX
+  char abs_secret[PATH_MAX];
+  ASSERT_NE(nullptr, realpath(secret_dir.c_str(), abs_secret));
+#else
+  auto abs_secret = realpath(secret_dir.c_str(), nullptr);
+  auto abs_secret_guard = detail::scope_exit([&]() { std::free(abs_secret); });
+  ASSERT_NE(nullptr, abs_secret);
+#endif
+  auto outside = std::string(abs_secret) + "/secret.txt";
+
+  auto se = detail::scope_exit([&] {
+    unlink((served_dir + "/file.txt").c_str());
+    unlink((served_dir + "/public.txt").c_str());
+    unlink((secret_dir + "/secret.txt").c_str());
+    rmdir(served_dir.c_str());
+    rmdir(secret_dir.c_str());
+  });
+
+  Server svr;
+  svr.set_mount_point("/", served_dir);
+  auto port = svr.bind_to_any_port(HOST);
+  std::thread listen_thread([&]() { svr.listen_after_bind(); });
+  auto se2 = detail::scope_exit([&] {
+    svr.stop();
+    listen_thread.join();
+  });
+  svr.wait_until_ready();
+
+  std::atomic<bool> stop{false};
+  std::thread racer([&] {
+    auto link_path = served_dir + "/file.txt";
+    while (!stop) {
+      unlink(link_path.c_str());
+      symlink(outside.c_str(), link_path.c_str());
+      unlink(link_path.c_str());
+      symlink("public.txt", link_path.c_str());
+    }
+  });
+
+  Client cli(HOST, port);
+  auto leaks = 0;
+  auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+  while (std::chrono::steady_clock::now() < deadline) {
+    auto res = cli.Get("/file.txt");
+    if (res && res->body.find("SECRET_DATA") != std::string::npos) { leaks++; }
+  }
+
+  stop = true;
+  racer.join();
+  EXPECT_EQ(0, leaks);
+}
 #else
 TEST(SymlinkTest, JunctionEscapeFromBaseDirectory) {
   auto secret_dir = std::string("junction_test_secret");
